@@ -7,6 +7,15 @@ name: Release tvOS IPA
 # Pushes to dev only release when the repository variable AUTO_RELEASE is "true"
 # (Settings > Secrets and variables > Actions > Variables). Run it by hand from the
 # Actions tab at any time; untick "publish" to check that the build works without releasing.
+#
+# The testflight job also signs a build and uploads it to TestFlight, once these repository
+# secrets exist (it skips itself with a warning until then):
+#   APP_STORE_CONNECT_KEY_ID       Key ID of an App Store Connect API key with the Admin role
+#   APP_STORE_CONNECT_ISSUER_ID    Issuer ID shown above the list of API keys
+#   APP_STORE_CONNECT_PRIVATE_KEY  Full contents of that key's AuthKey_XXXX.p8 file
+#   APPLE_TEAM_ID                  Your 10-character Apple Developer team ID
+# Optional repository variable APP_BUNDLE_ID replaces the project's bundle identifier,
+# for when the one in the project is registered to a different team.
 
 on:
   push:
@@ -24,6 +33,10 @@ on:
         description: "Bundle spelunkr.tv's Star4000 guide fonts (license unknown)"
         type: boolean
         default: false
+      testflight:
+        description: "Also upload a signed build to TestFlight (when publishing)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -115,3 +128,120 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "SpelunkrTV $TAG" \
             --notes-file notes.md
+
+  testflight:
+    if: >-
+      (github.event_name == 'push' && vars.AUTO_RELEASE == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.testflight)
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      XCODE_APP: /Applications/Xcode_27.2.app
+      ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+      TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
+    steps:
+      - name: Check for App Store Connect secrets
+        id: check
+        env:
+          ASC_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+        run: |
+          if [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$TEAM_ID" ] && [ -n "$ASC_PRIVATE_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Skipping TestFlight: add the APP_STORE_CONNECT_* and APPLE_TEAM_ID repository secrets to enable it."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.enabled == 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.enabled == 'true'
+        with:
+          node-version: 22
+
+      - name: Select Xcode
+        if: steps.check.outputs.enabled == 'true'
+        run: |
+          if [ -d "$XCODE_APP" ]; then sudo xcode-select -s "$XCODE_APP/Contents/Developer"; fi
+          xcodebuild -version
+
+      - name: Generate the schedule engine
+        if: steps.check.outputs.enabled == 'true'
+        run: node tools/update-engine.mjs
+
+      - name: Fetch the guide fonts
+        if: steps.check.outputs.enabled == 'true' && inputs.fonts
+        run: |
+          npm install --no-save wawoff2
+          node tools/fetch-fonts.mjs
+
+      - name: Install the API key
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          ASC_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+        run: |
+          key="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s\n' "$ASC_PRIVATE_KEY" > "$key"
+          chmod 600 "$key"
+          echo "ASC_KEY_PATH=$key" >> "$GITHUB_ENV"
+
+      - name: Archive (signed)
+        if: steps.check.outputs.enabled == 'true'
+        run: |
+          extra=()
+          if [ -n "$BUNDLE_ID" ]; then extra+=("PRODUCT_BUNDLE_IDENTIFIER=$BUNDLE_ID"); fi
+          xcodebuild archive \
+            -project SpelunkrTV.xcodeproj \
+            -scheme SpelunkrTV \
+            -configuration Release \
+            -destination 'generic/platform=tvOS' \
+            -derivedDataPath build \
+            -archivePath build/SpelunkrTV.xcarchive \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            INFOPLIST_KEY_ITSAppUsesNonExemptEncryption=NO \
+            "${extra[@]}" > archive.log 2>&1 || true
+          grep -E 'error:|ARCHIVE (SUCCEEDED|FAILED)' archive.log || true
+          grep -q 'ARCHIVE SUCCEEDED' archive.log || { tail -n 80 archive.log; exit 1; }
+          [ -f build/SpelunkrTV.xcarchive/Products/Applications/*.app/spelunkr-engine.js.txt ] || { echo "The schedule engine is missing from the archive"; exit 1; }
+
+      - name: Upload to TestFlight
+        if: steps.check.outputs.enabled == 'true'
+        run: |
+          cat > ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath build/SpelunkrTV.xcarchive \
+            -exportOptionsPlist ExportOptions.plist \
+            -exportPath build/export \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" > export.log 2>&1 || true
+          grep -E 'error:|EXPORT (SUCCEEDED|FAILED)|Upload' export.log || true
+          grep -q 'EXPORT SUCCEEDED' export.log || { tail -n 80 export.log; exit 1; }
+          echo "Uploaded build ${{ github.run_number }}. It shows up in TestFlight once App Store Connect finishes processing it."
+
+      - name: Remove the API key
+        if: always() && env.ASC_KEY_PATH != ''
+        run: rm -f "$ASC_KEY_PATH"
