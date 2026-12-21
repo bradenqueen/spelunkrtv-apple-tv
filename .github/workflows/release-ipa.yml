@@ -1,0 +1,117 @@
+name: Release tvOS IPA
+
+# Builds an unsigned SpelunkrTV.ipa and publishes it as a GitHub Release, so atvloadly
+# (tracking this repository's releases) can download it, re-sign it with its Apple ID and
+# install it on the Apple TV.
+#
+# Pushes to dev only release when the repository variable AUTO_RELEASE is "true"
+# (Settings > Secrets and variables > Actions > Variables). Run it by hand from the
+# Actions tab at any time; untick "publish" to check that the build works without releasing.
+
+on:
+  push:
+    branches: [dev]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the IPA as a GitHub Release (untick to only test the build)"
+        type: boolean
+        default: true
+      fonts:
+        description: "Bundle spelunkr.tv's Star4000 guide fonts (license unknown)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || vars.AUTO_RELEASE == 'true'
+    # The only GitHub-hosted image with Xcode 27 and the tvOS 27 SDK.
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      XCODE_APP: /Applications/Xcode_27.2.app
+      IPA_NAME: SpelunkrTV-tvOS.ipa
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Select Xcode
+        run: |
+          if [ -d "$XCODE_APP" ]; then sudo xcode-select -s "$XCODE_APP/Contents/Developer"; fi
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i appletvos
+
+      - name: Generate the schedule engine
+        run: node tools/update-engine.mjs
+
+      - name: Fetch the guide fonts
+        if: inputs.fonts
+        run: |
+          npm install --no-save wawoff2
+          node tools/fetch-fonts.mjs
+
+      - name: Work out the version
+        id: version
+        run: |
+          marketing=$(grep -m1 -Eo 'MARKETING_VERSION = [0-9.]+' SpelunkrTV.xcodeproj/project.pbxproj | awk '{print $3}')
+          echo "build=$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "tag=v${marketing}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild \
+            -project SpelunkrTV.xcodeproj \
+            -scheme SpelunkrTV \
+            -configuration Release \
+            -destination 'generic/platform=tvOS' \
+            -derivedDataPath build \
+            CURRENT_PROJECT_VERSION=${{ steps.version.outputs.build }} \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build > build.log 2>&1 || true
+          grep -E 'error:|BUILD (SUCCEEDED|FAILED)' build.log || true
+          grep -q 'BUILD SUCCEEDED' build.log || { tail -n 80 build.log; exit 1; }
+
+      - name: Package the IPA
+        run: |
+          app=$(find build/Build/Products/Release-appletvos -maxdepth 1 -name '*.app' | head -n 1)
+          [ -n "$app" ] || { echo "No .app was built"; exit 1; }
+          [ -f "$app/spelunkr-engine.js.txt" ] || { echo "The schedule engine is missing from $app"; exit 1; }
+          rm -rf dist && mkdir -p dist/Payload
+          cp -R "$app" dist/Payload/
+          (cd dist && zip -qry "$IPA_NAME" Payload)
+          ls -lh "dist/$IPA_NAME"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' -c 'Print :CFBundleShortVersionString' -c 'Print :CFBundleVersion' "$app/Info.plist"
+
+      - name: Publish the release
+        if: github.event_name == 'push' || inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          engine=$(head -n 1 SpelunkrTV/Engine/spelunkr-engine.js.txt)
+          {
+            echo "Unsigned tvOS build of \`${GITHUB_SHA::7}\` on \`${GITHUB_REF_NAME}\`: $(git log -1 --format=%s)"
+            echo
+            echo "atvloadly re-signs this IPA with its Apple ID when it installs it."
+            echo
+            echo "${engine#// }"
+          } > notes.md
+          gh release create "$TAG" "dist/$IPA_NAME" \
+            --target "$GITHUB_SHA" \
+            --title "SpelunkrTV $TAG" \
+            --notes-file notes.md
